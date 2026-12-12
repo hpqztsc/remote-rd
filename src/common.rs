@@ -120,7 +120,16 @@ impl Drop for SimpleCallOnReturn {
     }
 }
 
+/// `sodium_init()` chooses libsodium's implementations, so it runs before anything else uses the
+/// library: a later call swaps Poly1305 under a computation another thread is in the middle of.
+pub fn init_sodium() {
+    if hbb_common::sodiumoxide::init().is_err() {
+        log::error!("Failed to initialize libsodium");
+    }
+}
+
 pub fn global_init() -> bool {
+    init_sodium();
     #[cfg(all(target_os = "linux", feature = "drm"))]
     crate::platform::linux::dispatch_wayland_display_probe();
     #[cfg(target_os = "linux")]
@@ -849,12 +858,6 @@ async fn test_rendezvous_server_() {
     }
     let mut futs = Vec::new();
     for host in servers {
-        // 定制：wss:// 的备用节点不能这么探——connect_tcp 会真的建一条完整的
-        // ws 连接（TLS + 握手），探完就扔，Worker 那边 30 秒后还会因为它没注册
-        // 回一个 4004，纯属噪声。它的延迟由 rendezvous mediator 自己上报。
-        if hbb_common::websocket::is_ws_endpoint(&host) {
-            continue;
-        }
         futs.push(tokio::spawn(async move {
             let tm = std::time::Instant::now();
             if socket_client::connect_tcp(
@@ -2346,9 +2349,7 @@ async fn secure_tcp_impl(conn: &mut Stream, key: &str, log_on_success: bool) -> 
     // as WebSocket Secure (wss://) already provides transport layer encryption.
     // This doesn't affect the end-to-end encryption between clients,
     // it only avoids redundant encryption between client and server.
-    // 定制：wss 本身就加密了，而且 Cloudflare Workers 这类对端根本不实现 hbbs 的
-    // key_exchange；再握手会吃掉服务端发来的第一帧，导致后面协议错位。
-    if use_ws() || matches!(conn, Stream::WebSocket(_)) {
+    if use_ws() {
         return Ok(());
     }
     key_exchange(conn, key, log_on_success).await.map(|_| ())
@@ -2912,7 +2913,7 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
                         && (ip.segments()[0] & 0xe000) == 0x2000
                     {
                         // only use the first one, on mac, the first one is the stable
-                        // one, the last one is the temporary one. The middle ones are deperecated.
+                        // one, the last one is the temporary one. The middle ones are deprecated.
                         *PUBLIC_IPV6_ADDR.lock().unwrap() =
                             Some((SocketAddr::from((ip, 0)), Instant::now()));
                         log::debug!("Found public IPv6 address locally: {}", ip);
@@ -3358,11 +3359,9 @@ mod tests {
             "https://api.telegram.org/bot123/sendMessage",
             "https://admin.example.com"
         ));
-        // 定制：这里原来写的是 dk6.ztsc.host，而它正是本仓库的中继服务器，
-        // 断言「不要走中继代理」必然失败。换成与中继无关的域名，保持用例本意。
         assert!(!should_use_tcp_proxy_for_api_url(
-            "http://api.example.com:21114/api/login",
-            "http://api.example.com:21114"
+            "http://dk6.ztsc.host:21114/api/login",
+            "http://dk6.ztsc.host:21114"
         ));
         assert!(!should_use_tcp_proxy_for_api_url(
             "https://admin.example.com/api/login",

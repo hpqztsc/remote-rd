@@ -11,7 +11,6 @@ use crate::{
     tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type, upsert_tls_cache, TlsType},
     ResultType,
 };
-use anyhow::bail;
 use async_recursion::async_recursion;
 use bytes::{Bytes, BytesMut};
 use futures::{future::Either, SinkExt, StreamExt};
@@ -286,13 +285,15 @@ impl WsFramedStream {
                     );
                     if let tungstenite::Error::Http(response) = &e {
                         if response.status().is_redirection() {
-                            bail!(
+                            let message = format!(
                                 "WebSocket connection failed ({}). The server may not support WebSocket.",
                                 e
-                            )
+                            );
+                            return Err(anyhow::Error::new(e).context(message));
                         }
                     }
-                    bail!("WebSocket error: {}", e)
+                    let message = format!("WebSocket error: {e}");
+                    Err(anyhow::Error::new(e).context(message))
                 }
             },
         }
@@ -304,8 +305,6 @@ impl WsFramedStream {
         ms_timeout: u64,
     ) -> ResultType<Self> {
         let proxy_conf = Config::get_socks();
-        // 定制：每次建连都留一条痕迹，排查「一条链路出现两条 ws 连接」时靠它对齐时间线。
-        log::debug!("WsFramedStream::new: {}", url.as_ref());
         let (stream, addr) =
             Self::connect(url.as_ref(), local_addr, proxy_conf.as_ref(), ms_timeout).await?;
 
@@ -406,10 +405,10 @@ impl WsFramedStream {
                 Ok(msg) => msg,
                 Err(e) => {
                     log::error!("{}", e);
-                    return Some(Err(Error::new(
-                        ErrorKind::Other,
-                        format!("WebSocket protocol error: {}", e),
-                    )));
+                    return Some(Err(match e {
+                        tungstenite::Error::Io(err) => err,
+                        err => Error::new(ErrorKind::Other, err),
+                    }));
                 }
             };
 

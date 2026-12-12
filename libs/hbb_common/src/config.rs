@@ -113,9 +113,7 @@ const CHARS: &[char] = &[
     'm', 'n', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
 ];
 
-// 定制：主节点 + Cloudflare Workers 备用节点。备用节点必须写成完整的 wss URL：
-// check_ws() 见到 wss:// 会原样返回，客户端才会连 443 的 /ws/id，而不是主节点的 21118。
-pub const RENDEZVOUS_SERVERS: &[&str] = &["dk6.ztsc.host", "wss://rd-backup.ztsc.host/ws/id"];
+pub const RENDEZVOUS_SERVERS: &[&str] = &["dk6.ztsc.host"];
 pub const RS_PUB_KEY: &str = "XuICuhdJOMB8yFj85s7qwXnRfokuAjG6Bojw1ggLQuo=";
 
 pub const RENDEZVOUS_PORT: i32 = 21116;
@@ -340,8 +338,8 @@ pub struct PeerConfig {
     #[serde(flatten)]
     pub follow_remote_window: FollowRemoteWindow,
     #[serde(
-        default,
-        deserialize_with = "deserialize_string",
+        default = "PeerConfig::default_keyboard_mode",
+        deserialize_with = "PeerConfig::deserialize_keyboard_mode",
         skip_serializing_if = "String::is_empty"
     )]
     pub keyboard_mode: String,
@@ -426,7 +424,7 @@ impl Default for PeerConfig {
             show_quality_monitor: Default::default(),
             follow_remote_cursor: Default::default(),
             follow_remote_window: Default::default(),
-            keyboard_mode: Default::default(),
+            keyboard_mode: Self::default_keyboard_mode(),
             view_only: Default::default(),
             show_my_cursor: Default::default(),
             reverse_mouse_wheel: Self::default_reverse_mouse_wheel(),
@@ -641,6 +639,28 @@ impl Config2 {
         *lock = cfg;
         lock.store();
         true
+    }
+
+    /// Replaces the configuration while keeping each preserved key's stored value or absence.
+    pub fn set_preserving_keys(mut incoming: Self, preserved_keys: &[&str]) -> bool {
+        let mut current = CONFIG2.write().unwrap();
+        current.preserve_keys(&mut incoming.options, preserved_keys);
+        if *current == incoming {
+            return false;
+        }
+        *current = incoming;
+        current.store();
+        true
+    }
+
+    fn preserve_keys(&self, options: &mut HashMap<String, String>, preserved_keys: &[&str]) {
+        for &key in preserved_keys {
+            if let Some(value) = self.options.get(key) {
+                options.insert(key.to_owned(), value.clone());
+            } else {
+                options.remove(key);
+            }
+        }
     }
 }
 
@@ -1074,15 +1094,15 @@ impl Config {
     pub fn get_rendezvous_servers() -> Vec<String> {
         let s = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
         if !s.is_empty() {
-            return Self::with_builtin_backups(vec![s]);
+            return vec![s];
         }
         let s = Self::get_option("custom-rendezvous-server");
         if !s.is_empty() {
-            return Self::with_builtin_backups(vec![s]);
+            return vec![s];
         }
         let s = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
         if !s.is_empty() {
-            return Self::with_builtin_backups(vec![s]);
+            return vec![s];
         }
         let serial_obsolute = CONFIG2.read().unwrap().serial > SERIAL;
         if serial_obsolute {
@@ -1092,48 +1112,10 @@ impl Config {
                 .map(|x| x.to_owned())
                 .collect();
             if !ss.is_empty() {
-                return Self::with_builtin_backups(ss);
+                return ss;
             }
         }
         return RENDEZVOUS_SERVERS.iter().map(|x| x.to_string()).collect();
-    }
-
-    /// 取出 host 部分，去掉 scheme、路径和端口，用来判断两个地址是不是同一台。
-    fn host_only_of(s: &str) -> String {
-        let s = s
-            .trim_start_matches("wss://")
-            .trim_start_matches("ws://")
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
-        let s = s.split('/').next().unwrap_or(s);
-        match s.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h.to_owned(),
-            _ => s.to_owned(),
-        }
-    }
-
-    /// 定制：不管主节点是从哪儿来的（界面里填的、exe 参数带的、还是环境给的），
-    /// 只要它就是我们自己的 dk6，就把编译期写死的备用节点接在后面。
-    /// 上游这里遇到前三种来源会直接 return 单个节点——结果是只要用户在设置里
-    /// 填过一次服务器地址，failover 就静默失效，主节点一挂客户端彻底连不上。
-    fn with_builtin_backups(mut servers: Vec<String>) -> Vec<String> {
-        let Some(primary) = servers.first().cloned() else {
-            return servers;
-        };
-        if RENDEZVOUS_SERVERS.is_empty() || Self::host_only_of(&primary) != Self::host_only_of(RENDEZVOUS_SERVERS[0]) {
-            // 不是我们的主节点，别把别人的 ID 往我们的备用节点上送
-            return servers;
-        }
-        for backup in &RENDEZVOUS_SERVERS[1..] {
-            let dup = servers
-                .iter()
-                .any(|x| Self::host_only_of(x) == Self::host_only_of(backup));
-            if !dup {
-                servers.push((*backup).to_owned());
-                log::info!("failover: 备用节点 {} 已加入候选列表", backup);
-            }
-        }
-        servers
     }
 
     pub fn reset_online() {
@@ -1145,12 +1127,6 @@ impl Config {
         let mut host = "".to_owned();
         let mut delay = i64::MAX;
         for (tmp_host, tmp_delay) in ONLINE.lock().unwrap().iter() {
-            // 定制：这个字段会被拿去拼 API 服务器地址（http://{host}:21114）、
-            // 也会被当成裸主机名用，所以不能存 wss:// 这种带 scheme 的地址。
-            // 备用节点的延迟照常记进 ONLINE，只是不参与「选谁写进 config」。
-            if crate::websocket::is_ws_endpoint(tmp_host) {
-                continue;
-            }
             if tmp_delay > &0 && tmp_delay < &delay {
                 delay = *tmp_delay;
                 host = tmp_host.to_string();
@@ -1422,6 +1398,20 @@ impl Config {
         }
         config.options = v;
         config.store();
+    }
+
+    /// Replaces the options while keeping each preserved key's stored value or absence.
+    pub fn set_options_preserving_keys(
+        mut options: HashMap<String, String>,
+        preserved_keys: &[&str],
+    ) {
+        Self::purify_options(&mut options);
+        let mut current = CONFIG2.write().unwrap();
+        current.preserve_keys(&mut options, preserved_keys);
+        if current.options != options {
+            current.options = options;
+            current.store();
+        }
     }
 
     pub fn get_option(k: &str) -> String {
@@ -2094,6 +2084,17 @@ impl PeerConfig {
         UserDefaultConfig::read(keys::OPTION_VIEW_STYLE)
     );
     serde_field_string!(
+        default_keyboard_mode,
+        deserialize_keyboard_mode,
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            // Mobile clients cannot encode physical keyboard events in Legacy mode.
+            // The `keyboard-mode` display setting is unsupported on mobile controllers.
+            String::new()
+        } else {
+            UserDefaultConfig::read(keys::OPTION_KEYBOARD_MODE)
+        }
+    );
+    serde_field_string!(
         default_scroll_style,
         deserialize_scroll_style,
         UserDefaultConfig::read(keys::OPTION_SCROLL_STYLE)
@@ -2523,6 +2524,9 @@ impl UserDefaultConfig {
             keys::OPTION_VIEW_STYLE => self.get_string(key, "adaptive", vec!["original"]),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             keys::OPTION_VIEW_STYLE => self.get_string(key, "original", vec!["adaptive"]),
+            keys::OPTION_KEYBOARD_MODE => {
+                self.get_string(key, "map", vec!["legacy", "translate"])
+            }
             keys::OPTION_SCROLL_STYLE => {
                 self.get_string(key, "scrollauto", vec!["scrolledge", "scrollbar"])
             }
@@ -3003,6 +3007,7 @@ pub mod keys {
     pub const OPTION_USE_ALL_MY_DISPLAYS_FOR_THE_REMOTE_SESSION: &str =
         "use_all_my_displays_for_the_remote_session";
     pub const OPTION_VIEW_STYLE: &str = "view_style";
+    pub const OPTION_KEYBOARD_MODE: &str = "keyboard_mode";
     pub const OPTION_SCROLL_STYLE: &str = "scroll_style";
     pub const OPTION_EDGE_SCROLL_EDGE_THICKNESS: &str = "edge-scroll-edge-thickness";
     pub const OPTION_IMAGE_QUALITY: &str = "image_quality";
@@ -3548,7 +3553,23 @@ mod tests {
     }
 
     #[test]
+    fn preserves_multiple_option_keys() {
+        let mut stored = Config2::default();
+        stored.options.insert("present".into(), "local".into());
+        let mut incoming = HashMap::from([
+            ("present".into(), "replacement".into()),
+            ("absent".into(), "new".into()),
+            ("editable".into(), "changed".into()),
+        ]);
+        stored.preserve_keys(&mut incoming, &["present", "absent"]);
+        assert_eq!(incoming["present"], "local");
+        assert!(!incoming.contains_key("absent"));
+        assert_eq!(incoming["editable"], "changed");
+    }
+
+    #[test]
     fn test_overwrite_settings() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         DEFAULT_SETTINGS
             .write()
             .unwrap()
@@ -3737,6 +3758,7 @@ mod tests {
 
     #[test]
     fn test_peer_config_deserialize() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let default_peer_config = toml::from_str::<PeerConfig>("").unwrap();
         // test custom_resolution
         {
@@ -3781,6 +3803,7 @@ mod tests {
 
     #[test]
     fn test_store_load() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let peerconfig_id = "123456789";
         let cfg: PeerConfig = Default::default();
         cfg.store(&peerconfig_id);
@@ -3821,5 +3844,41 @@ mod tests {
         let non_service_root = Config::ipc_path_for_uid(ROOT_UID, "");
         let non_service_user = Config::ipc_path_for_uid(USER_UID, "");
         assert_ne!(non_service_root, non_service_user);
+    }
+
+    #[test]
+    fn peer_keyboard_mode_with_display_override() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let key = keys::OPTION_KEYBOARD_MODE;
+        OVERWRITE_DISPLAY_SETTINGS
+            .write()
+            .unwrap()
+            .insert(key.into(), "legacy".into());
+        let expected_default = if cfg!(any(target_os = "android", target_os = "ios")) {
+            ""
+        } else {
+            "legacy"
+        };
+        assert_eq!(PeerConfig::default().keyboard_mode, expected_default);
+        for (toml, expected) in [
+            ("", expected_default),
+            (r#"keyboard_mode = """#, expected_default),
+            (r#"keyboard_mode = "map""#, "map"),
+        ] {
+            assert_eq!(
+                toml::from_str::<PeerConfig>(toml).unwrap().keyboard_mode,
+                expected
+            );
+        }
+        OVERWRITE_DISPLAY_SETTINGS.write().unwrap().remove(key);
+    }
+
+    #[test]
+    fn keyboard_mode_defaults_to_map() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        assert_eq!(
+            UserDefaultConfig::default().get(keys::OPTION_KEYBOARD_MODE),
+            "map"
+        );
     }
 }

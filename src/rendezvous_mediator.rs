@@ -3,7 +3,7 @@ use std::{
     hash::BuildHasher,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, RwLock,
     },
     time::{Duration, Instant},
@@ -15,6 +15,7 @@ use hbb_common::{
     allow_err,
     anyhow::{self, bail},
     config::{self, option2bool, use_ws, Config, CONNECT_TIMEOUT, REG_INTERVAL, RENDEZVOUS_PORT},
+    futures::future::join_all,
     log,
     protobuf::Message as _,
     rendezvous_proto::*,
@@ -38,6 +39,8 @@ use crate::{
 
 type Message = RendezvousMessage;
 
+const FAST_RETRY_TIMEOUT: u64 = 3_000;
+
 fn connection_meta(
     control_permissions: Option<ControlPermissions>,
     controlled_context: Option<ControlledContext>,
@@ -45,6 +48,7 @@ fn connection_meta(
     ConnectionMeta {
         control_permissions,
         controlled_context,
+        ..Default::default()
     }
 }
 
@@ -78,8 +82,6 @@ fn is_reported_relay(relay_server: &str, now: Instant) -> bool {
 }
 
 lazy_static::lazy_static! {
-    // 定制：failover 用来算「多久没收到服务端消息」，用进程内单调时钟避免系统改时间。
-    static ref PROC_START: Instant = Instant::now();
     static ref SOLVING_PK_MISMATCH: Mutex<String> = Default::default();
     static ref LAST_MSG: Mutex<(SocketAddr, Instant)> = Mutex::new((SocketAddr::new([0; 4].into(), 0), Instant::now()));
     static ref LAST_RELAY_MSG: Mutex<(SocketAddr, Instant)> = Mutex::new((SocketAddr::new([0; 4].into(), 0), Instant::now()));
@@ -237,19 +239,6 @@ impl IceRoute {
 }
 
 static SHOULD_EXIT: AtomicBool = AtomicBool::new(false);
-/// 定制：failover 用。最近一次收到 hbbs 应答的时刻（进程启动后的秒数），0 表示还没收到过。
-/// 只记「有没有 socket 连接」不够：UDP 对端挂了 socket 是不会有感知的。
-static LAST_SERVER_MSG: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-fn uptime_secs() -> u64 {
-    PROC_START.elapsed().as_secs()
-}
-
-#[inline]
-fn mark_server_msg() {
-    LAST_SERVER_MSG.store(uptime_secs(), Ordering::SeqCst);
-}
 static MANUAL_RESTARTED: AtomicBool = AtomicBool::new(false);
 static MANUAL_RESTART_NOTIFY: Notify = Notify::const_new();
 static SENT_REGISTER_PK: AtomicBool = AtomicBool::new(false);
@@ -355,9 +344,6 @@ impl RendezvousMediator {
         }
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
-        // 定制：下一轮从哪个节点开始试。连上过再掉线的话，从它的下一个开始，
-        // 免得在刚失效的节点上白等一个注册超时。
-        let mut start_idx = 0usize;
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
@@ -365,95 +351,35 @@ impl RendezvousMediator {
             if !config::option2bool("stop-service", &Config::get_option("stop-service"))
                 && !crate::platform::installing_service()
             {
-                // 定制：顺序 failover。上游是「同时连所有服务器、任一退出就全体退出」，
-                // 有两个问题：① 备用节点连不稳会把主节点的连接一起拖下线；
-                // ② UDP 通道对端挂了时 start_udp 会无限重试、永不返回，压根走不到备用节点。
-                // 所以这里把每个节点的连接跑在独立任务里，外加一个「注册超时」看门狗：
-                // 25 秒内没拿到过服务端应答就 abort 掉，换下一个节点。
+                let mut futs = Vec::new();
                 let servers = Config::get_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
-                let n = servers.len();
-                for k in 0..n {
-                    let idx = (start_idx + k) % n;
-                    let host = servers[idx].clone();
-                    LAST_SERVER_MSG.store(0, Ordering::SeqCst);
-                    let handle = tokio::spawn(Self::start(server.clone(), host.clone()));
-                    let mut registered = false;
-                    let attempt_start = Instant::now();
-                    // 定制：挂在备用节点上时，隔 5 分钟探一次主节点，探通就切回去
-                    let mut next_probe_at = Instant::now() + Duration::from_secs(300);
-                    let mut back_to_primary = false;
-                    while !handle.is_finished() {
-                        sleep(2.).await;
-                        let seen = LAST_SERVER_MSG.load(Ordering::SeqCst);
-                        if seen > 0 {
-                            registered = true;
-                        }
-                        // ① 一直没注册成功：给 20 秒（DNS + 握手足够），到点换下一个节点。
-                        // ② 注册过但 65 秒没再收到任何东西：这条通道其实已经废了。
-                        //    start_udp 自己不判超时，只会无限重发，所以只能在这里判死。
-                        //    阈值要大于「心跳间隔 × 2」：服务端 30 秒一次心跳，65 秒刚好能
-                        //    容忍丢一个，又不至于让切换拖太久。
-                        let dead = if registered {
-                            uptime_secs().saturating_sub(seen) >= 65
-                        } else {
-                            // wss 首次握手实测能到 14 秒（TLS + 冷启动的 Durable Object），
-                            // 20 秒不够用，给到 40 秒
-                            attempt_start.elapsed().as_secs() >= 40
-                        };
-                        if dead {
-                            if registered {
-                                log::warn!("{} 已 65 秒无应答，判定链路失效，切换到下一个节点", &host);
-                            } else {
-                                log::warn!("{} 40 秒内没能注册成功，切换到下一个节点", &host);
+                for host in servers.clone() {
+                    let server = server.clone();
+                    let timeout = timeout.clone();
+                    futs.push(tokio::spawn(async move {
+                        if let Err(err) = Self::start(server, host).await {
+                            #[cfg(target_os = "macos")]
+                            if crate::platform::is_host_unreachable_error(&err) {
+                                // An app update can briefly invalidate its Local Network policy.
+                                *timeout.write().unwrap() = FAST_RETRY_TIMEOUT;
                             }
-                            handle.abort();
-                            break;
-                        }
-                        // 定制：备用节点连得好好的时候，定期确认主节点是不是已经恢复。
-                        // 用一次真实的 register_peer 注册来判定——只要对端有应答就算活。
-                        if registered && idx != 0 && Instant::now() >= next_probe_at {
-                            next_probe_at = Instant::now() + Duration::from_secs(300);
-                            if Self::probe_rendezvous(&servers[0]).await {
-                                log::info!("主节点 {} 已恢复，切回去", &servers[0]);
-                                back_to_primary = true;
-                                handle.abort();
-                                break;
-                            }
-                        }
-                    }
-                    match handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
                             let err = format!("rendezvous mediator error: {err}");
                             // When user reboot, there might be below error, waiting too long
                             // (CONNECT_TIMEOUT 18s) will make user think there is bug
                             if err.contains("10054") || err.contains("11001") {
                                 // No such host is known. (os error 11001)
                                 // An existing connection was forcibly closed by the remote host. (os error 10054): also happens for UDP
-                                *timeout.write().unwrap() = 3000;
+                                *timeout.write().unwrap() = FAST_RETRY_TIMEOUT;
                             }
                             log::error!("{err}");
                         }
-                        // abort 掉的（注册超时）：正常路径，不用报错
-                        Err(_) => {}
-                    }
-                    if MANUAL_RESTARTED.load(Ordering::SeqCst) {
-                        // 用户点了「重启服务」或改了配置：回到外层循环重连，不要继续切备用节点
-                        break;
-                    }
-                    if registered {
-                        if back_to_primary {
-                            // 主节点恢复了：回到列表第一个重新开始
-                            start_idx = 0;
-                        } else {
-                            // 连上过又掉线：下一轮从它的下一个节点开始试
-                            start_idx = (idx + 1) % n;
-                        }
-                        break;
-                    }
+                        // SHOULD_EXIT here is to ensure once one exits, the others also exit.
+                        SHOULD_EXIT.store(true, Ordering::SeqCst);
+                    }));
                 }
+                join_all(futs).await;
             } else {
                 server.write().unwrap().close_connections();
             }
@@ -474,14 +400,6 @@ impl RendezvousMediator {
     }
 
     fn get_host_prefix(host: &str) -> String {
-        // 定制：备用节点是 wss://host/ws/id 形式，前缀先去协议头和路径，
-        // 否则配置键会变成 "wss://rd-backup" 这种没法看的东西。
-        let host = host
-            .trim_start_matches("wss://")
-            .trim_start_matches("ws://")
-            .split('/')
-            .next()
-            .unwrap_or(host);
         host.split(".")
             .next()
             .map(|x| {
@@ -625,7 +543,6 @@ impl RendezvousMediator {
         match msg {
             Some(rendezvous_message::Union::RegisterPeerResponse(rpr)) => {
                 update_latency();
-                mark_server_msg();
                 if rpr.request_pk {
                     log::info!("request_pk received from {}", self.host);
                     self.register_pk(sink).await?;
@@ -633,7 +550,6 @@ impl RendezvousMediator {
             }
             Some(rendezvous_message::Union::RegisterPkResponse(rpr)) => {
                 update_latency();
-                mark_server_msg();
                 match rpr.result.enum_value() {
                     Ok(register_pk_response::Result::OK) => {
                         Config::set_key_confirmed(true);
@@ -718,33 +634,6 @@ impl RendezvousMediator {
         Ok(())
     }
 
-    /// 定制：探一下某个节点活不活——走一次真实的 register_peer 注册，
-    /// 收到任意一帧就说明对端在正常应答。只给「主节点恢复了吗」这种判断用，
-    /// 探完就把连接丢掉，不影响当前正在用的通道。
-    async fn probe_rendezvous(host: &str) -> bool {
-        let host = check_port(host, RENDEZVOUS_PORT);
-        let probe = async {
-            let mut conn = connect_tcp(host.clone(), 8000).await?;
-            let key = crate::get_key(true).await;
-            crate::secure_tcp(&mut conn, &key).await?;
-            let mut msg_out = Message::new();
-            msg_out.set_register_peer(RegisterPeer {
-                id: Config::get_id(),
-                serial: Config::get_serial(),
-                ..Default::default()
-            });
-            Sink::Stream(&mut conn).send(&msg_out).await?;
-            match conn.next().await {
-                Some(Ok(bytes)) => Ok::<bool, anyhow::Error>(!bytes.is_empty()),
-                _ => Ok(false),
-            }
-        };
-        matches!(
-            tokio::time::timeout(Duration::from_secs(10), probe).await,
-            Ok(Ok(true))
-        )
-    }
-
     pub async fn start_tcp(server: ServerPtr, host: String) -> ResultType<()> {
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start tcp: {}", hbb_common::websocket::check_ws(&host));
@@ -759,8 +648,6 @@ impl RendezvousMediator {
         };
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
-        // 定制：wss 通道的主动心跳时间戳
-        let mut last_ping: Option<Instant> = None;
         let mut last_recv_msg = Instant::now();
         // we won't support connecting to multiple rendzvous servers any more, so we can use a global variable here.
         Config::set_host_key_confirmed(&rz.host_prefix, false);
@@ -777,10 +664,6 @@ impl RendezvousMediator {
                     last_recv_msg = Instant::now();
                     let bytes = res.ok_or_else(|| anyhow::anyhow!("Rendezvous connection is reset by the peer"))??;
                     if bytes.is_empty() {
-                        // 定制：空帧就是服务端心跳（原生 hbbs 和 Cloudflare Workers 版都发），
-                        // 它同样证明这条链路还通，必须计入活跃时间，否则下面的判死逻辑
-                        // 会把一条健康的连接按心跳周期反复掐断。
-                        mark_server_msg();
                         // After fixing frequent register_pk, for websocket, nginx need to set proxy_read_timeout to more than 60 seconds, eg: 120s
                         // https://serverfault.com/questions/1060525/why-is-my-websocket-connection-gets-closed-in-60-seconds
                         conn.send_bytes(bytes::Bytes::new()).await?;
@@ -802,20 +685,6 @@ impl RendezvousMediator {
                         last_register_sent.map(|x| x.elapsed().as_millis() as i64).unwrap_or(REG_INTERVAL) >= REG_INTERVAL {
                         rz.register_pk(Sink::Stream(&mut conn)).await?;
                         last_register_sent = Some(Instant::now());
-                    } else if hbb_common::websocket::is_ws_endpoint(&host)
-                        && last_recv_msg.elapsed().as_secs() >= 45
-                        && last_ping
-                            .map(|x| x.elapsed().as_secs() >= (REG_INTERVAL / 1000) as u64)
-                            .unwrap_or(true)
-                    {
-                        // 定制：服务端自己有 30 秒一次的空帧心跳，正常情况这里一次都不用发。
-                        // 只有连着 45 秒没收到任何东西时才补一发 register_peer 探活：
-                        // 它要是也不回，就是真的断了，让上面的判死逻辑接手。
-                        // （1.5.7 是每 15 秒无条件发一次，实测每发一次会多开一条 ws 连接，
-                        //   两条连接抢同一个 session，反而把主连接饿死。）
-                        log::debug!("{} 静默 45 秒，补发一次心跳", &host);
-                        rz.register_peer(Sink::Stream(&mut conn)).await?;
-                        last_ping = Some(Instant::now());
                     }
                 }
             }
@@ -830,8 +699,6 @@ impl RendezvousMediator {
             || Config::is_proxy()
             || use_ws()
             || crate::is_udp_disabled()
-            // 定制：端点本身就是 wss:// 时（Cloudflare Workers 备用节点），必须走 TCP + WebSocket
-            || hbb_common::websocket::is_ws_endpoint(&host)
         {
             Self::start_tcp(server, host).await
         } else {
@@ -1518,15 +1385,6 @@ impl RendezvousMediator {
 
     fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {
         crate::common::check_relay_uuid(&rr.uuid)?;
-        // 定制：Cloudflare Workers 版给的中继地址是一整条 wss URL
-        // （wss://<域名>/ws/relay/<uuid>），它和本站点同源，但过不了下面那套
-        // 「端口 +1」的比较，会被当成「对端没提供过这个中继」丢掉——实测
-        // 切到备用节点后会话根本建不起来，日志是 Ignored relay request。
-        if hbb_common::websocket::is_ws_endpoint(&rr.relay_server)
-            && Self::get_host_prefix(&rr.relay_server) == Self::get_host_prefix(&self.host)
-        {
-            return Ok(());
-        }
         if !is_reported_relay(&rr.relay_server, now)
             && check_port(&rr.relay_server, config::RELAY_PORT)
                 != check_port(self.get_relay_server(String::new()), config::RELAY_PORT)
@@ -1676,7 +1534,7 @@ async fn udp_nat_listen(
     peer_addr: SocketAddr,
     peer_addr_v4: SocketAddr,
     server: ServerPtr,
-    meta: ConnectionMeta,
+    mut meta: ConnectionMeta,
     slot: PunchSlot,
 ) -> ResultType<()> {
     let tm = Instant::now();
@@ -1693,6 +1551,7 @@ async fn udp_nat_listen(
         // The KCP session is up: from here it is a connection like any other and the connection
         // layer's own limits apply to it, so the place goes back for the next punch.
         drop(slot);
+        meta.is_kcp = true;
         crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta).await?;
         Ok(())
     };
@@ -1860,7 +1719,7 @@ where
             Ok(stream) => return Some(stream),
             // Not logged one by one, but the count says which gateway it was: RST fails a
             // punch at once and fits a dozen into the window, a silent drop holds the one
-            // punch for the whole of it. `connect_tcp_local` keeps no errno anyway.
+            // punch for the whole of it.
             Err(_) => round += 1,
         }
     }
