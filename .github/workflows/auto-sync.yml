@@ -110,6 +110,17 @@ jobs:
             echo "无内容变化，跳过提交。"
             exit 0
           fi
+          # GITHUB_TOKEN 是 GitHub App token，没有 workflows 权限：提交里只要带上
+          # .github/workflows/** 的改动，远端就会拒绝（refusing to allow a GitHub App
+          # to create or update workflow ... without `workflows` permission），
+          # 后面的构建与发版全部跳过。sync-upstream.sh 已改为整目录保留本仓库自己的
+          # workflow，这里再设一道闸，让问题在提交前就报出来而不是被远端打回。
+          WF_CHANGED="$(git diff --cached --name-only -- .github/workflows)"
+          if [ -n "$WF_CHANGED" ]; then
+            echo "::error::提交中包含 .github/workflows 变更，GITHUB_TOKEN 无 workflows 权限，已中止。"
+            printf '%s\n' "$WF_CHANGED"
+            exit 1
+          fi
           git commit -m "chore: sync upstream rustdesk ${VERSION}"
           git push origin HEAD:master
 

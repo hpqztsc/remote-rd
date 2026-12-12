@@ -20,7 +20,7 @@ RUSTDESK_URL="${UPSTREAM_RUSTDESK_URL:-https://github.com/rustdesk/rustdesk.git}
 HBB_URL="${UPSTREAM_HBB_URL:-https://github.com/rustdesk/hbb_common.git}"
 
 CUSTOM_DIR=".github/custom"      # 本仓库自有内容，同步后需保留
-KEEP_WORKFLOWS="auto-release.yml auto-sync.yml publish-update-manifest.yml"
+KEEP_WORKFLOWS="auto-release.yml auto-sync.yml publish-update-manifest.yml"  # 仅用于校验
 
 log() { printf '\n\033[1;32m[sync]\033[0m %s\n' "$*"; }
 err() { printf '\n\033[1;31m[sync:error]\033[0m %s\n' "$*"; }
@@ -43,13 +43,21 @@ git -C "$WORK/hbb_common" checkout --quiet "$HB_COMMIT" \
   || die "切换 hbb_common@$HB_COMMIT 失败"
 
 # ---------- 2. 备份本仓库自有内容 ----------
-mkdir -p "$WORK/keep/wf"
+# .github/workflows 整目录保留：只吃上游的源码，不吃上游的 CI。
+#   1) GitHub 禁止 GITHUB_TOKEN 提交 .github/workflows/** 的改动（App token 没有
+#      workflows 权限），上游自带的 bridge.yml / pr-evidence-check.yml 一旦进提交，
+#      push 就会被远端拒绝，同步从此每天失败且不发布；
+#   2) 本仓库的 flutter-build.yml / flutter-ci.yml / ci.yml 都是改过的（版本号取自
+#      Cargo.toml、去掉 master push 触发等），被上游覆盖等于把修好的地方打回去。
+mkdir -p "$WORK/keep"
 if [ -d "$CUSTOM_DIR" ]; then
   cp -a "$CUSTOM_DIR" "$WORK/keep/custom"
 fi
-for wf in $KEEP_WORKFLOWS; do
-  [ -f ".github/workflows/$wf" ] && cp -a ".github/workflows/$wf" "$WORK/keep/wf/"
-done
+if [ -d .github/workflows ]; then
+  cp -a .github/workflows "$WORK/keep/workflows"
+else
+  die "找不到 .github/workflows，无法保留本仓库的 CI 定义"
+fi
 
 # ---------- 3. 用上游内容替换工作区（保留 .git） ----------
 find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
@@ -65,7 +73,9 @@ printf "\n" > .gitignore
 # ---------- 5. 还原自有内容 ----------
 mkdir -p .github/workflows
 [ -d "$WORK/keep/custom" ] && cp -a "$WORK/keep/custom" .github/
-cp -a "$WORK/keep/wf/." .github/workflows/ 2>/dev/null || true
+# 整目录换成备份：上游带的 workflow 一个都不留，直奔 .git 里那份提交内容。
+rm -rf .github/workflows
+cp -a "$WORK/keep/workflows" .github/workflows
 
 # ---------- 6. 定制：服务器地址 / 公钥 / 管理后台 ----------
 CFG="libs/hbb_common/src/config.rs"
@@ -128,6 +138,10 @@ grep -q 'admin\.rustdesk\.com' src/common.rs \
   && bad "仍有 admin.rustdesk.com 残留" || ok "无 admin.rustdesk.com 残留"
 grep -qF 'children: []' "$DART" \
   && ok "服务器设置入口已隐藏" || bad "服务器设置入口未隐藏"
+
+for wf in $KEEP_WORKFLOWS; do
+  [ -f ".github/workflows/$wf" ] && ok "workflow 保留: $wf" || bad "workflow 丢失: $wf"
+done
 
 # AV1 必须全局禁用：上游只对 32 位禁用，64 位声明可用但不做运行时探测，
 # 无 AV1 硬编的设备协商到 AV1 后会永远停在等待传输画面。
