@@ -255,10 +255,10 @@ jobs:
             '    *) files+=("$1"); shift ;;' \
             '  esac' \
             'done' \
+            'mkdir -p "$dest" || exit 1' \
             'for f in "${files[@]}"; do' \
             '  /c/Windows/System32/tar.exe -xf "$f" -C "$dest" || exit 1' \
             'done' \
-            'mkdir -p "$dest" || exit 1' \
             > "$RUNNER_TEMP/shims/unzip"
           chmod +x "$RUNNER_TEMP/shims/unzip"
           echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
@@ -694,10 +694,10 @@ jobs:
             '    *) files+=("$1"); shift ;;' \
             '  esac' \
             'done' \
+            'mkdir -p "$dest" || exit 1' \
             'for f in "${files[@]}"; do' \
             '  /c/Windows/System32/tar.exe -xf "$f" -C "$dest" || exit 1' \
             'done' \
-            'mkdir -p "$dest" || exit 1' \
             > "$RUNNER_TEMP/shims/unzip"
           chmod +x "$RUNNER_TEMP/shims/unzip"
           echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
