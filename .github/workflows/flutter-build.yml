@@ -171,7 +171,11 @@ jobs:
 
   build-for-windows-flutter:
     name: ${{ matrix.job.target }}
-    needs: [build-RustDeskTempTopMostWindow, generate-bridge]
+    # 定制：只等 bridge 生成。TopMostWindow 辅助作业在 windows-11-arm 上偶发
+    # "compiler limit: internal heap limit reached"（纯资源抖动），挂在 needs 里
+    # 会把 x64/arm64 两个主构建一起堵成 skipped。产物缺失时下面 Download 步骤会
+    # 在对应 matrix 上直接报错，不会静默产出缺 DLL 的包。
+    needs: [generate-bridge]
     runs-on: ${{ matrix.job.os }}
     strategy:
       fail-fast: false
@@ -2259,7 +2263,9 @@ jobs:
             pushd /workspace
             export CARGO_INCREMENTAL=0
             export DEB_ARCH=${{ matrix.job.deb_arch }}
-            python3 ./build.py --flutter --skip-cargo
+            # 1.5.5 起 build.py 默认给 Linux deb/pacman 带上 drm+drm-wake，容器里没有
+            # libdrmtap 的构建环境，会撞 assert_staged_binary_is_drm；普通包显式 --no-drm。
+            python3 ./build.py --flutter --skip-cargo --no-drm
             for name in rustdesk*??.deb; do
               mv "$name" "${name%%.deb}-${{ matrix.job.arch }}.deb"
             done
@@ -2525,7 +2531,7 @@ jobs:
             # use the .so built on the runner; build.py checks it is the pinned checkout
             export DRMTAP_PREBUILT_DIR=/workspace/third_party/libdrmtap/build-pkg
             # ask build.py for the features so this line and the packaging line cannot drift
-            FEATURES=$(python3 ./build.py --flutter --drm --hwcodec --unix-file-copy-paste --print-features)
+            FEATURES=$(python3 ./build.py --flutter --hwcodec --unix-file-copy-paste --print-features)
             # an empty or error-shaped value would silently build a stock binary
             for want in drm drm-wake; do
               case ",$FEATURES," in
@@ -2611,7 +2617,7 @@ jobs:
             pushd /workspace
             export CARGO_INCREMENTAL=0
             export DEB_ARCH=amd64
-            python3 ./build.py --flutter --drm --hwcodec --unix-file-copy-paste --skip-cargo
+            python3 ./build.py --flutter --hwcodec --unix-file-copy-paste --skip-cargo
             for name in rustdesk*??.deb; do
               mv "$name" "${name%%.deb}-x86_64.deb"
             done
