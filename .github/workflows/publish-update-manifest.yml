@@ -16,6 +16,11 @@ on:
         description: "要生成清单的 Release tag（纯版本号，如 1.5.3）"
         required: true
         type: string
+      ref:
+        description: "检出哪个提交（留空则用触发本次运行的 commit）。Auto Sync 由同步提交发起，须显式传它的 sha，否则会用旧版本的 res/update 脚本生成清单。"
+        required: false
+        type: string
+        default: ""
     secrets:
       RUSTDESK_UPDATE_ED25519_SEED:
         required: false
@@ -39,6 +44,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - uses: actions/setup-python@v5
         with:

@@ -33,6 +33,9 @@ jobs:
       changed: ${{ steps.run.outputs.changed }}
       version: ${{ steps.run.outputs.version }}
       reason: ${{ steps.run.outputs.reason }}
+      # 同步提交的 sha：发版作业必须检出这个提交，不能用调用方的 github.sha
+      # （那还停在同步前的旧源码上，会构建出旧版本却按新版本号发布）。
+      sha: ${{ steps.push.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,6 +101,7 @@ jobs:
           echo "reason=synced" >> "$GITHUB_OUTPUT"
 
       - name: Commit and push
+        id: push
         if: steps.run.outputs.changed == 'true'
         env:
           VERSION: ${{ steps.run.outputs.version }}
@@ -123,6 +127,7 @@ jobs:
           fi
           git commit -m "chore: sync upstream rustdesk ${VERSION}"
           git push origin HEAD:master
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Close stale upstream alerts
         if: steps.run.outputs.changed == 'true'
@@ -157,6 +162,11 @@ jobs:
     with:
       upload-artifact: true
       upload-tag: ${{ needs.sync.outputs.version }}
+      # 定制：产物版本号与检出提交都要跟着同步结果走。
+      # 少了 version，flutter-build 会回退到内置的 1.5.3，产物名与更新清单全错；
+      # 少了 ref，检出的是调用方的旧 sha，等于"新版本号 + 旧源码"。
+      version: ${{ needs.sync.outputs.version }}
+      ref: ${{ needs.sync.outputs.sha }}
 
   publish-manifest:
     name: Publish update manifest
@@ -166,6 +176,7 @@ jobs:
     secrets: inherit
     with:
       version: ${{ needs.sync.outputs.version }}
+      ref: ${{ needs.sync.outputs.sha }}
 
   report:
     name: Report sync result

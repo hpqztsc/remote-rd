@@ -15,6 +15,13 @@ on:
       version:
         type: string
         default: ""
+      # 定制：检出的提交。留空则沿用触发本次运行的 commit（Auto Release 走 push 触发，
+      # github.sha 就是新提交，没问题）；Auto Sync 是"同步作业自己 push 出一个新提交"，
+      # 调用方的 github.sha 仍停在同步前，必须显式传同步提交的 sha，否则会用旧源码
+      # 构建出按新版本号发布/签名清单的产物。
+      ref:
+        type: string
+        default: ""
       publish-update-metadata:
         type: boolean
         default: false
@@ -79,6 +86,7 @@ jobs:
         if: ${{ inputs.publish-update-metadata }}
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Install Python
@@ -200,6 +208,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Restore bridge files
@@ -215,6 +224,40 @@ jobs:
         uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
         with:
           version: ${{ env.LLVM_VERSION }}
+
+      - name: Provide unzip for Git Bash (Windows)
+        # windows-2022 / windows-11-arm 的 Git Bash 里已经没有 unzip 了，而
+        # subosito/flutter-action 的 setup.sh 就是 `unzip -q <zip> -d <dir>`：
+        # 缺它时解压静默失败（action 仍报 success），到 `flutter doctor -v` 才炸，
+        # 报的错还完全看不出根因。这里用 System32\tar.exe（bsdtar，能解 zip）
+        # 造一个最小的 unzip 兼容脚本顶上，sciter 作业里那句 `unzip usbmmidd_v2.zip`
+        # 也一起被照顾好。
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if command -v unzip >/dev/null 2>&1; then
+            echo "unzip already available: $(command -v unzip)"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/shims"
+          printf '%s\n' \
+            '#!/usr/bin/env bash' \
+            'dest="."; files=()' \
+            'while [ $# -gt 0 ]; do' \
+            '  case "$1" in' \
+            '    -d) dest="$2"; shift 2 ;;' \
+            '    -d*) dest="${1#-d}"; shift ;;' \
+            '    -*) shift ;;' \
+            '    *) files+=("$1"); shift ;;' \
+            '  esac' \
+            'done' \
+            'for f in "${files[@]}"; do' \
+            '  /c/Windows/System32/tar.exe -xf "$f" -C "$dest" || exit 1' \
+            'done' \
+            > "$RUNNER_TEMP/shims/unzip"
+          chmod +x "$RUNNER_TEMP/shims/unzip"
+          echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/shims/unzip" 2>&1 | head -1 || true
 
       - name: Install flutter
         id: flutter
@@ -617,7 +660,42 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
+
+      - name: Provide unzip for Git Bash (Windows)
+        # windows-2022 / windows-11-arm 的 Git Bash 里已经没有 unzip 了，而
+        # subosito/flutter-action 的 setup.sh 就是 `unzip -q <zip> -d <dir>`：
+        # 缺它时解压静默失败（action 仍报 success），到 `flutter doctor -v` 才炸，
+        # 报的错还完全看不出根因。这里用 System32\tar.exe（bsdtar，能解 zip）
+        # 造一个最小的 unzip 兼容脚本顶上，sciter 作业里那句 `unzip usbmmidd_v2.zip`
+        # 也一起被照顾好。
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if command -v unzip >/dev/null 2>&1; then
+            echo "unzip already available: $(command -v unzip)"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/shims"
+          printf '%s\n' \
+            '#!/usr/bin/env bash' \
+            'dest="."; files=()' \
+            'while [ $# -gt 0 ]; do' \
+            '  case "$1" in' \
+            '    -d) dest="$2"; shift 2 ;;' \
+            '    -d*) dest="${1#-d}"; shift ;;' \
+            '    -*) shift ;;' \
+            '    *) files+=("$1"); shift ;;' \
+            '  esac' \
+            'done' \
+            'for f in "${files[@]}"; do' \
+            '  /c/Windows/System32/tar.exe -xf "$f" -C "$dest" || exit 1' \
+            'done' \
+            > "$RUNNER_TEMP/shims/unzip"
+          chmod +x "$RUNNER_TEMP/shims/unzip"
+          echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/shims/unzip" 2>&1 | head -1 || true
 
       - name: Install LLVM and Clang
         uses: rustdesk-org/install-llvm-action-32bit@6aa7d9ad3df84dff01cd4596dd0fc880a7f47fce # no release tag; commit 2026-05-26
@@ -828,6 +906,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Install flutter
@@ -957,6 +1036,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Import the codesign cert
@@ -1250,6 +1330,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Install Python
@@ -1516,6 +1597,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Install flutter
@@ -1789,6 +1871,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Install flutter
@@ -1956,6 +2039,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Set Swap Space
@@ -2286,6 +2370,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Set Swap Space
@@ -2622,6 +2707,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Modify vcpkg.json for armv7
@@ -2839,6 +2925,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Download Binary
@@ -2915,6 +3002,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Download Binary
@@ -2977,6 +3065,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Prepare env

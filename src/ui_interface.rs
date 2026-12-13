@@ -1626,6 +1626,9 @@ pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
             // 定制：立即用新 ID 重新向 rendezvous 服务器注册。
             // 不重启的话界面虽然显示新 ID，但服务端仍是旧 ID，
             // 外部设备按新 ID 连不进来（实测 5 分钟内无 update_pk）。
+            // rendezvous_mediator 在 iOS 上不编译（见 src/lib.rs），必须加门，
+            // 否则 iOS 构建报 error[E0433]: could not find `rendezvous_mediator`。
+            #[cfg(target_os = "android")]
             crate::rendezvous_mediator::RendezvousMediator::restart();
         }
     }
