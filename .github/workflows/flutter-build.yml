@@ -1079,17 +1079,27 @@ jobs:
           popd
 
       - name: Install build runtime
-        # x86_64 的 macos runner 上 llvm 的依赖（readline）已经没有 bottle，要走源码，
-        # 从 ftp.gnu.org 拉包偶发失败，甚至整步 hang 到 2.5 小时（会导致整轮跑不完、
-        # 连 rerun-failed-jobs 都被 403 挡住）。这里加超时 + 三次重试。
-        timeout-minutes: 30
+        # 这个作业里真正被用到的只有 create-dmg（打包 dmg），llvm 从头到尾没有任何一处引用。
+        # 但 x86_64（macos-15-intel）上 llvm 已经没有 bottle，brew 会现场源码编译 llvm 23：
+        # 光升级 cmake 就花 25 分钟，30 分钟超时都装不完，之前还 hang 到 2.5 小时。
+        # 所以 Intel 那台跳过 llvm，只装 create-dmg；arm64 有 bottle，继续装（几秒）。
+        timeout-minutes: 20
         run: |
           for i in 1 2 3; do
-            if brew install llvm create-dmg; then break; fi
-            echo "brew install 第 $i 次失败，15 秒后重试"
+            if brew install create-dmg; then break; fi
+            echo "create-dmg 第 $i 次失败，15 秒后重试"
             sleep 15
           done
-          brew list llvm >/dev/null 2>&1 || { echo "::error::llvm 没装上"; exit 1; }
+          command -v create-dmg >/dev/null 2>&1 || { echo "::error::create-dmg 没装上"; exit 1; }
+          if [ "${{ matrix.job.arch }}" = "aarch64" ]; then
+            for i in 1 2 3; do
+              if brew install llvm; then break; fi
+              echo "llvm 第 $i 次失败，15 秒后重试"
+              sleep 15
+            done
+          else
+            echo "x86_64: 跳过 llvm（无 bottle，需源码编译，且本作业未使用）"
+          fi
           # pkg-config is handled in a separate step, because it may be already installed by `macos-latest`(14.7.1) runner
           if command -v pkg-config &>/dev/null; then
               echo "pkg-config is already installed"
