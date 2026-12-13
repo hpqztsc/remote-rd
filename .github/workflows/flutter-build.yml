@@ -258,6 +258,7 @@ jobs:
             'for f in "${files[@]}"; do' \
             '  /c/Windows/System32/tar.exe -xf "$f" -C "$dest" || exit 1' \
             'done' \
+            'mkdir -p "$dest" || exit 1' \
             > "$RUNNER_TEMP/shims/unzip"
           chmod +x "$RUNNER_TEMP/shims/unzip"
           echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
@@ -696,6 +697,7 @@ jobs:
             'for f in "${files[@]}"; do' \
             '  /c/Windows/System32/tar.exe -xf "$f" -C "$dest" || exit 1' \
             'done' \
+            'mkdir -p "$dest" || exit 1' \
             > "$RUNNER_TEMP/shims/unzip"
           chmod +x "$RUNNER_TEMP/shims/unzip"
           echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
@@ -1077,8 +1079,17 @@ jobs:
           popd
 
       - name: Install build runtime
+        # x86_64 的 macos runner 上 llvm 的依赖（readline）已经没有 bottle，要走源码，
+        # 从 ftp.gnu.org 拉包偶发失败，甚至整步 hang 到 2.5 小时（会导致整轮跑不完、
+        # 连 rerun-failed-jobs 都被 403 挡住）。这里加超时 + 三次重试。
+        timeout-minutes: 30
         run: |
-          brew install llvm create-dmg
+          for i in 1 2 3; do
+            if brew install llvm create-dmg; then break; fi
+            echo "brew install 第 $i 次失败，15 秒后重试"
+            sleep 15
+          done
+          brew list llvm >/dev/null 2>&1 || { echo "::error::llvm 没装上"; exit 1; }
           # pkg-config is handled in a separate step, because it may be already installed by `macos-latest`(14.7.1) runner
           if command -v pkg-config &>/dev/null; then
               echo "pkg-config is already installed"
@@ -2621,6 +2632,16 @@ jobs:
             for name in rustdesk*??.deb; do
               mv "$name" "${name%%.deb}-x86_64.deb"
             done
+            # 1.5.5 起 drm 变成默认特性，build.py 的 deb 统一叫 `rustdesk`，不再自动产出
+            # `rustdesk-unattended-wayland`。主包 control 里本来就写着
+            # `Conflicts/Replaces: rustdesk-unattended-wayland`，所以这里把包名和文件名
+            # 一起改回去，既保持与普通包可区分，也让下面的 drm 校验步骤继续有效。
+            drm_src="rustdesk-${{ env.VERSION }}-x86_64.deb"
+            rm -rf /tmp/drmdeb
+            dpkg-deb -R "$drm_src" /tmp/drmdeb
+            sed -i 's/^Package: rustdesk$/Package: rustdesk-unattended-wayland/' /tmp/drmdeb/DEBIAN/control
+            dpkg-deb --root-owner-group -b /tmp/drmdeb "rustdesk-unattended-wayland-${{ env.VERSION }}-x86_64.deb"
+            rm -f "$drm_src"
 
       # build.py can exit 0 on some inner failures, so check the artifact rather than the status.
       # The package name is the informed consent for consent-free capture, so a stock binary must
